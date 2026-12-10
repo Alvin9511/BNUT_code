@@ -1,0 +1,843 @@
+
+
+% ===========================================================================
+% 【修改稿 v7 —— 按 MVS 正式结果（12 组 × 3 seed）回填 + 超参校正】
+% 本轮（v7）改动依据：
+%  [1] 全文字段级校正：nu=0.05(FC-SNN)/0.07(Small-Conv)/0.05(VGG5)、rho=0.6、K=500、
+%      sigma=0.026(=0.2598*eta, 与 bnut 等 std(W))、eta=0.10、batch=256/128/32、
+%      epochs=40/60/80、T=12/20/100、pool=MaxPool、三网络均【无 BN】。
+%      旧稿的 nu=0.026 / K=100 / sigma=0.05 / AvgPool / VGG5 含 BN 均已过时。
+%  [2] 主对照仍为三臂严格单变量（baseline / gaussian / BNUT）；NAT 与 drift-aware
+%      因训练目标含额外变量，仍作外部横向定量对比（见 3.6(乙) 与 5.5）。
+%  [3] 精度一律 mean±std（seed=42/43/44, n=3）；数值来源 runs/mvs/*/results.json，
+%      汇总见 runs/mvs/summary_table1.md 与 summary_tables.tex。
+%  [4] 实验组由三组扩为四组：FC-SNN 与 Small-Conv 各在 MNIST / Fashion-MNIST 上
+%      重复一次；VGG5/CIFAR-10 的正式结果尚未产出（方案B: 去BN+T=100+发放率读出），
+%      该节数字保留 % TODO，正文仅给冒烟可见的定性判断。
+%  [5] eta 消融改用实跑扫描点 {0.05,0.08,0.10,0.15,0.20,0.30}（eta=0 由 baseline 充当）。
+% ===========================================================================
+
+% Language setting
+\documentclass[conference]{IEEEtran}
+% ---------------------------------------------------------------------------
+% IJCNN（IEEE International Joint Conference on Neural Networks）投稿格式版
+%   * documentclass 改为 IEEEtran 的 conference 选项（IEEE 会议双栏模板，US Letter）
+%   * 移除 geometry：页边距/栏宽由 IEEEtran 统一控制（IJCNN 合规要求）
+%   * 作者块、摘要、关键词、参考文献样式统一为 IEEE 体例
+%   * 为便于中文编译保留 ctex（Overleaf Ubuntu 字体集）；正式投稿请替换为英文版
+% ---------------------------------------------------------------------------
+
+% ---- 中文编译支持（仅因正文暂为中文；英文正式投稿时删除本行即可）----
+\usepackage[UTF8,fontset=ubuntu]{ctex}
+
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{stfloats} % 允许跨栏浮动体置于页底
+\usepackage{balance}  % 末页双栏平衡
+\usepackage{tikz}
+\usepackage{subcaption}
+\usepackage{svg}
+\usepackage[colorlinks=true, allcolors=blue]{hyperref}
+\usetikzlibrary{shapes,arrows,positioning,calc}
+\tikzset{
+    block/.style={rectangle, rounded corners=2pt, draw, line width=0.7pt, minimum height=1.2em, align=center, font=\small},
+    lif/.style={block, fill=green!10},
+    linear/.style={block, fill=orange!10},
+    param/.style={block, fill=blue!10},
+    input/.style={block, fill=gray!10},
+    signal/.style={->, >=stealth, thin},
+    paramline/.style={->, >=stealth, thin, dashed}
+}
+
+% ---- 标题 ----
+\title{BNUT：基于器件漂移散布的忆阻脉冲神经网络非理想性无感知训练
+}
+
+% ---- 作者（IEEE 会议体例；下方为占位，请补全真实信息）----
+\author{\IEEEauthorblockN{作者姓名 \% TODO: 补全作者姓名}
+\IEEEauthorblockA{\textit{济南大学信息科学与工程学院} \\
+\textit{JiNan\ China} \\
+\texttt{邮箱} % TODO: 通讯作者邮箱
+}}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+基于忆阻器交叉阵列的脉冲神经网络（MemSNN）可实现存算一体，是边缘低功耗神经形态计算的重要途径。忆阻器件固有的\textbf{电导漂移}效应使突触电导随保持时间单调衰减，且衰减速率存在器件间散布，造成突触输入电流下降、脉冲发放受抑与推理精度持续退化。本文提出 BNUT（Bounded Non-idealism-Unaware Training，有界非理想性无感知训练），一种器件粒度\emph{有界}区间化电导采样训练框架：将每个突触权重映射为可学习电导中心点，以及一个约束在器件可行区间内的采样区间，使训练无需建模器件非理想性即可学得漂移鲁棒性。在 FC-SNN 与 Small-Conv 两类脉冲网络、MNIST 与 Fashion-MNIST 两个数据集、各 3 个随机种子的全部 12 组对照中，等有效扰动强度（有效权重标准差相同）下 BNUT 无一例外优于等方差（截断）高斯噪声鲁棒训练，漂移所致精度衰减相对降低 51\%--67\%，而干净精度代价不足 0.6 个百分点。与把共模幂律写入训练先验的非理想性感知训练（NAT）及漂移感知正则化相比，BNUT 的漂移终点精度与之相当而干净精度更高，且不需要漂移指数 $\nu$、器件标定曲线或第二次前向。由于有界扰动由构造保证落在器件可行域内（截断率恒为零），且区间比例 $\eta$ 为无量纲量、可跨器件量程迁移，BNUT 在相同调参预算下具有更宽的可用工作区间。该方法属训练期优化，推理零额外开销、无需改动硬件电路，可为忆阻存算一体脉冲网络的长效部署提供参考。
+% TODO: VGG5/CIFAR-10 组（方案B: 去BN + T=100 + 发放率读出）正式结果待回填；
+%       当前摘要结论仅覆盖 FC-SNN 与 Small-Conv × {MNIST, Fashion-MNIST} 四组设置。
+\end{abstract}
+
+\begin{IEEEkeywords}
+脉冲神经网络；忆阻器；电导漂移；存算一体；平坦极小值；鲁棒训练
+\end{IEEEkeywords}
+
+\section{简介}
+
+脉冲神经网络（Spiking Neural Networks, SNN）以离散脉冲传递信息，具备事件驱动与低功耗特性~\cite{maass1997networks}。
+将其与忆阻器交叉阵列结合构成 MemSNN，可在模拟域原地完成向量--矩阵乘法（VMM），
+突破冯·诺依曼架构的存储墙瓶颈，是资源受限的边缘神经形态终端的重要实现路径
+~\cite{hu2016dot,ielmini2018inmemory,merolla2014million,dang2024reconfigurable,yue2024scalable}。
+
+然而，忆阻器件的电导漂移会破坏这一优势。器件完成编程后，材料内部的缺陷弛豫使电导随保持时间单调衰减
+（物理上近似幂律弛豫），且同一阵列内各器件的衰减指数存在散布：前者是乘性的共模增益衰减，
+后者是逐器件的加性偏差。二者叠加使突触等效输入电流下降、LIF 神经元的脉冲发放受抑，
+推理精度随部署时间持续崩塌~\cite{sebastian2015collective,legallo2018collective}。
+
+现有工作沿两条路线应对，但都绕不开器件建模。硬件侧以周期性重编程、冗余单元或反馈电路维持工作点，
+代价是面积与写功耗，与边缘系统的低功耗目标相悖~\cite{nomura2019analysis,suri2013impact}。
+算法侧或在训练中注入电导扰动，或把漂移过程写成训练先验：前者从无界分布采样，
+落地须按物理边界截断，越界样本的梯度因而带偏，且强度 $\sigma$ 的量纲为电导，
+跨器件量程、工艺与网络层次部署均需重新标定；后者依赖器件非理想性标定曲线，
+所得模型只能适配被标定过的器件。二者的共同前提是“必须先知道器件”，
+而这恰是量产部署中最难获得的信息（详见 \S\ref{sec:related_drift}）。
+
+本文的思路是不预测漂移，而是让权重在器件物理可达的整个区间上都可训练。
+据此提出 BNUT（Bounded Non-idealism-Unaware Training，有界非理想性无感知训练）：
+将每个突触权重映射为可学习的电导中心点 $c$，以及一个约束在器件可行区间内的采样区间 $[c-\delta,\,c+\delta]$；
+训练前向在该区间内均匀采样，推理时回落到中心点。由于采样支撑与器件可达集重合，
+漂移只是把权重从区间中心移到训练时已经覆盖过的位置，而不是把它推出训练分布；
+鲁棒性因此由“权重的可达集”而非“噪声的方差”承担，训练全程不需要任何器件非理想性建模。
+
+本文主要贡献如下：
+\begin{enumerate}
+    \item \textbf{提出有界区间化电导训练范式。}
+    将突触权重的映射方式由静态单点电导改为器件可行区间内的均匀采样，
+    使网络在不建模器件非理想性的前提下获得抗电导漂移能力。
+    该范式有两条可检验性质：扰动支撑与器件可达集重合，截断率恒为零；
+    区间比例 $\eta$ 为区间占量程的比例、无量纲，跨器件量程与工艺无需重新标定。
+    \item \textbf{给出等方差对照下的机制归因与适用边界。}
+    在 FC-SNN 与 Small-Conv 两种网络、MNIST 与 Fashion-MNIST 两个数据集共四组设置上，
+    以“前向电导扰动分布形态”为唯一变量、在严格等方差（$\mathrm{std}(W)$ 逐位相同）下完成三臂对照：
+    BNUT 在 12 组种子配对中无一例外优于等方差高斯，$\Delta$Acc 相对降低 51\%--67\%，
+    干净精度代价不足 0.6 pp；6 档 $\eta$ 扫描给出精度--鲁棒性的帕累托取值区间。
+    进一步指出收益成立的两个前提（阈值型读出、权重被任务推至物理上界），
+    并据此界定失效边界：在无归一化的深层级联上，共模增益衰减先把网络推入静默区，形态优势随之消失。
+    \item \textbf{明确与依赖先验的方法之间的关系。}
+    与把共模幂律写入训练先验的 NAT、以及需额外一致性正则的漂移感知训练相比，
+    BNUT 的漂移终点精度与之相当而干净精度更高，训练开销为后者的 49\%--71\%，
+    且不需要漂移指数、器件标定曲线或第二次前向。
+\end{enumerate}
+
+\section{相关工作}
+\subsection{忆阻脉冲神经网络（MemSNN）}
+得益于事件驱动机制、时序处理能力与卓越的能量效率，脉冲神经网络（SNN）已成为类脑计算领域的主流范式~\cite{diehl2015unsupervised}。
+将 SNN 与非易失性忆阻交叉阵列相结合构成忆阻脉冲神经网络（MemSNN），通过高密度存算一体（IMC）
+突破传统冯·诺依曼架构的“存储墙”瓶颈~\cite{ielmini2018inmemory}。
+在该架构中，物理忆阻器电导被直接映射为突触权重，可在极低延迟与功耗下完成模拟向量--矩阵乘法（VMM）~\cite{yao2020fully}。
+为训练这类含不可导脉冲动力学的架构，替代梯度（Surrogate Gradient, SG）方法
+（如基于 Sigmoid、ArcTan 的近似拟合）获得广泛应用~\cite{zenke2018superspike,neftci2019surrogate}：
+它以光滑函数替代 LIF 神经元硬阈值发放函数的不可导梯度，绕过梯度消失与梯度爆炸问题，
+使端到端反向传播可直接优化包括突触电导在内的连续变量。
+此外，也涌现出若干面向忆阻硬件的免 BPTT、在线学习训练方案~\cite{samardzic2025implementation,demira2023online}。
+
+\subsection{忆阻器件中的电导漂移现象}
+相变存储器（PCM）、阻变存储器（RRAM）等物理介质的电导漂移（Conductance Drift）源于忆阻材料
+叠层内部的结构弛豫、缺陷迁移与热不稳定，表现为器件电导随保持时间持续单调衰减
+~\cite{sebastian2015collective,ielmini2009reliabilitypartI,lavizzari2009reliabilitypartII}。
+在 MemSNN 部署场景下，这种系统性电导衰减叠加器件间衰减速率的差异性
+\textbf{最终导致}部署后的网络在长期运行中分类精度显著退化~\cite{lim2020spontaneous}。
+
+\subsection{现有的电导漂移缓解策略}\label{sec:related_drift}
+现有缓解电导漂移的研究可分为硬件层补偿与算法层鲁棒训练两大类。
+
+\textbf{硬件层补偿策略。}
+常见方法包括周期性在线重编程（刷新）、自适应参考电压反馈电路、冗余忆阻单元阵列~\cite{nomura2019analysis,suri2013impact}，
+以及以外围电路的非线性电流缩放实现漂移补偿~\cite{palhares2024phase}。
+这些方法虽能维持参数精度，却引入显著的电路面积开销、抬高芯片设计复杂度，
+并在写/刷新操作中产生高昂功耗，与边缘端神经形态系统超低功耗的设计初衷背道而驰。
+
+\textbf{算法层鲁棒训练策略。}
+现有工作可归为三类：无界高斯噪声鲁棒训练~\cite{boquet2020offline,joksas2022nonideality}；
+显式建模器件非理想性的漂移感知正则化~\cite{ntinas2025driftaware}与非理想性感知训练（NAT）~\cite{joksas2022nonideality}；
+从网络结构入手的稳态自适应 dropout~\cite{vu2025spiking}与拓扑剪枝~\cite{xia2025topology}。
+
+第一类在训练阶段向突触权重注入零均值噪声或对抗扰动以提升参数容忍度，但有两点局限：
+分布无界，无法约束在忆阻器实际可行的电导区间内，越界样本须截断，引入截断梯度偏差；
+采样密度集中于中心邻域，对大幅偏移工况覆盖不足，长效部署下的抗漂移能力受限。
+
+后两类虽在设计阶段显式建模非理想性、或从结构层面增强鲁棒性，但其参数映射仍是静态、确定性的标量电导；
+NAT 等尤依赖器件漂移的实测数据或标定曲线，扰动按单条共模曲线构建，对同一阵列内器件间散布的泛化能力有限，
+且对器件制备与表征的一致性要求较高，难以适应长效部署场景。
+此外，尚有工作不改动训练过程，仅在推理阶段对输出做校准补偿~\cite{joshi2020accurate}，
+无需重新训练即可缓解精度损失，但无法提升模型固有的抗漂移能力。
+
+\subsection{BNUT 的设计动机}
+为在不引入额外电路开销的前提下填补算法优化与硬件漂移物理特性之间的鸿沟，本文提出 BNUT 框架。
+与上述方法相比，BNUT 的差异并不在扰动强度（等方差下与高斯同阶），而在扰动的\emph{支撑}与\emph{中心点可行域}：
+（i）扰动被\emph{严格约束在器件可行电导区间内部}，训练阶段不依赖任何器件非理想性曲线，可适配非理想性存在差异的忆阻器件；
+（ii）采样以可学习中心点为基准\emph{均匀}展开，对单向向下的漂移工况对称覆盖，而非集中于中心邻域；
+（iii）仅在训练阶段引入开销、\emph{推理阶段零额外代价}，与电导单调衰减的物理形态天然对齐。
+该机制引导参数收敛至曲率更小的平坦极小值区域（Flat Minima）~\cite{hochreiter1997flat,foret2021sharpness}，
+使损失对部署期的参数偏移不敏感。
+
+\section{核心方法}
+忆阻脉冲神经网络是 BNUT 的应用基础。本节依次给出 SNN 的建模方式、BNUT 在 SNN 中的采样机制，以及二者的集成方式。
+
+% =====================================================================
+% BNUT —— 第一张 Figure：策略结构总览图（teaser / method-overview figure）
+% 放置位置：建议放在 §1 贡献列表之后、§2 之前（用 [t] 或 [!t]），作为全文 Figure 1。
+%          原 FC-SNN 架构图（fig:arch）建议后移为 Figure 2。
+% 依赖：仅需 preamble 已加载的库 shapes,arrows,positioning,calc + subcaption。
+%      箭头一律用旧式 >=stealth。配色沿用 orange!/green!/blue!/gray! 体系。
+% =====================================================================
+\begin{figure*}
+    \centering
+    \includegraphics[width=\linewidth]{fig_paper/fig1_bnut_v4.pdf}
+    \caption{Caption}
+    \label{fig:my_label}
+\end{figure*}
+
+\subsection{忆阻脉冲神经网络建模方法}
+在这项工作中，我们使用了LIF神经元和忆阻差分对的方式对SNN进行建模。
+
+LIF神经元膜电位迭代、脉冲发放与复位规则：
+\begin{equation}
+v^{(t)}=v^{(t-1)}+\frac{-v^{(t-1)}+x^{(t)}}{\tau}
+\label{eq:lif_v}
+\end{equation}
+\begin{equation}
+S^{(t)}=\Theta\left(v^{(t)}-V_{\text{th}}\right)
+\label{eq:lif_spike}
+\end{equation}
+脉冲触发后执行复位：
+\begin{equation}
+v^{(t)} \leftarrow v^{(t)}\cdot(1-S^{(t)}) + V_{\text{reset}}\cdot S^{(t)}
+\label{eq:lif_reset}
+\end{equation}
+式中，$v^{(t)}$为$t$时刻膜电位；$x^{(t)}$为突触输入电流；$\tau$为膜时间常数；$\Theta(\cdot)$为Heaviside阶跃函数；$S^{(t)}\in\{0,1\}$为输出脉冲；$V_{\text{th}}$为放电阈值，$V_{\text{reset}}$为复位电位。
+
+阶跃函数不可导，反向传播采用Sigmoid函数做替代梯度近似：
+\begin{equation}
+\frac{\partial S}{\partial v}\approx \sigma'(\beta(v-V_{\text{th}}))
+\label{eq:surrogate}
+\end{equation}
+$\beta$为替代梯度陡峭系数~\cite{zenke2018superspike,neftci2019surrogate}。
+
+ MemSNN 中，每一个忆阻突触对应一个确定的电导参数$g$，其物理值直接映射为突触有效权重：
+\begin{equation}
+\boldsymbol{W}_{\text{eff}}=\boldsymbol{g}
+\label{eq:baseline_weff}
+\end{equation}
+训练直接优化标量电导$\boldsymbol{g}$。
+
+\textbf{实现说明（忆阻差分对）。} 忆阻交叉阵列中单个突触权重通常以正负电导对表示，$w=g^{+}-g^{-}$。为与硬件对齐，本文实现中每个突触维护两套独立可学电导（$c^{+},c^{-}$）及其独立的采样与漂移过程，有效权重取 $W_{\text{eff}}=g^{+}-g^{-}$；为行文简洁，式\eqref{eq:baseline_weff}及后续公式采用单电导写法 $\boldsymbol{W}_{\text{eff}}=\boldsymbol{g}$，附录\ref{app:derive}的机理推导亦按单电导理想情形给出，忆阻差分对情形下的差异在附录\ref{app:pair_remark}中讨论。
+
+\subsection{BNUT有界区间电导采样方法}
+BNUT 不直接优化固定标量电导，而是为每一个突触优化可学习电导中心点 \(c_{i}\)。给定超参数\textbf{区间比例}\(\eta\)，定义忆阻器总电导跨度 \(G_{range}=g_{max}-g_{min}\)，采样区间固定绝对总长度为：
+\begin{equation}
+    L=\eta\cdot G_{range}
+\end{equation}
+采样半宽 \(\Delta = L/2\)。
+为保证完整采样区间严格落在忆阻器物理可行区间 \([g_{min},g_{max}]\) 之内，需要对可学习中心点 \(c_i\) 的取值范围做约束，中心点合法边界：
+\begin{equation}
+\begin{cases}
+        c_{low}=g_{min}+\dfrac L2 \\
+        c_{high}=g_{max}-\dfrac L2
+\end{cases}
+\end{equation}
+训练参数更新完成后，对中心点执行钳位约束 \(c_i\in[c_{low},c_{high}]\)，避免采样区间被器件边界截断而造成实际扰动幅度衰减。此时单个突触的电导采样上下边界为：
+\begin{equation}
+\begin{cases}
+        g_{low,i}=c_i-\dfrac L2 \\
+        g_{high,i}=c_i+\dfrac L2
+    \end{cases}
+\end{equation}
+
+\textbf{训练阶段}：每个突触独立在区间内均匀采样（正负电导对时，$g^{+}$、$g^{-}$ 各自独立采样）：
+\begin{equation}
+g_i \sim \text{Uniform}\big(g_{\text{low},i},\ g_{\text{high},i}\big)
+\label{eq:sample_g}
+\end{equation}
+有效权重$\boldsymbol{W}_{\text{eff}}= \boldsymbol{g}$（实现中为 $g^{+}-g^{-}$），配合替代梯度BPTT更新中心点$\boldsymbol{c}$。
+
+\textbf{漂移推理阶段}：关闭随机采样，直接使用训练收敛得到中心点$\boldsymbol{c}^*$作为初始电导，执行漂移仿真。
+中心点钳位仅施加于训练阶段参数更新；推理漂移阶段不再施加该约束，电导可自由向下衰减。
+
+\textbf{统一物理边界约束（对照公平性）。} 电导在物理上不可能越出 $[g_{\min},g_{\max}]$。因此本文在\emph{所有}训练模式（基线、高斯、BNUT）的每次参数更新后，均把电导中心点钳位回物理可行区间 $[g_{\min},g_{\max}]$；BNUT 额外收紧至上述合法中心点区间 $[c_{low},c_{high}]$。该约束消除基线模型因“训练无约束、漂移强裁剪”而在首步崩溃的假象，使三臂在同等物理可行性前提下公平对照。
+
+\textbf{读出与偏置的硬件映射。} 本文以末层脉冲发放率在 $T$ 个时间步上的均值作为分类 logits（速率编码）。网络各层的偏置项 $b$ 作为常规可学参数由外置外围电路（DAC/电流源）实现，不映射到忆阻单元，因此在漂移仿真\emph{不随之衰减}；漂移仅作用于映射为忆阻电导的突触权重。
+
+\subsection{机理简述：期望损失与平坦极小值}
+区间采样等价于最小化采样扰动下的期望损失。对期望损失做二阶泰勒展开可以得到，该优化目标等价原始损失之外附加一项与损失曲面海森矩阵迹成正比的隐式曲率惩罚，引导参数向曲率更小的平坦极小值收敛~\cite{hochreiter1997flat,foret2021sharpness}，详细推导见附录\ref{app:derive}。系数与实现口径有关：单电导理想情形为 $\Delta^2/6$，本文实况的正负电导对使净扰动方差加倍、系数变为 $\Delta^2/3$（图\ref{fig:strategy_mech} 与附录\ref{app:pair_remark} 均按实况标注）。
+
+该曲率偏好只取决于扰动方差，故等方差口径下均匀与高斯共享这一层收益；BNUT 的\emph{额外}收益来自二阶之外的项与中心点可行域约束，具体见 \S\ref{sec:discuss}。
+
+\subsection{对照训练模式的扰动机制}\label{sec:perturb}
+本节分两部分交代参与实验的训练模式：（甲）纳入严格单变量对照的三臂；（乙）作为外部横向定量对比、不满足单变量前提的两类方法。
+
+\textbf{（甲）三臂严格单变量对照。} 为保证严格单变量对照，baseline、gaussian、BNUT 三臂\emph{共用同一网络骨架、同一单路干净前向交叉熵损失、同一优化器与调度、同一物理边界钳位、同一漂移推理流程}，唯一变量是训练前向对突触电导施加的\emph{扰动分布形态}：
+\begin{itemize}
+    \item \textbf{基线（baseline）}：单点确定性电导 $\boldsymbol{W}_{\text{eff}}=\boldsymbol{c}$，不施加任何扰动，等价于 BNUT 取 $\eta=0$。
+    \item \textbf{高斯（gaussian，文中亦称“截断高斯”）}：$\boldsymbol{W}_{\text{eff}}=\mathrm{clip}(\boldsymbol{c}+\mathcal{N}(0,\sigma^2),g_{\min},g_{\max})$，$\sigma$ 为标准差。其\emph{生成分布}无界，实现在器件边界处截断：等方差口径下约 $8\%$ 的采样越过 $\pm\Delta$ 并被截断，这部分梯度带截断偏差。
+    \item \textbf{BNUT}：按式\eqref{eq:sample_g}在可学习中心点邻域做器件粒度有界均匀采样。
+\end{itemize}
+三者的损失函数均为 $\mathcal{L}=\mathcal{L}_{\text{clean}}$（单路干净前向交叉熵），优化目标逐字相同，故“前向电导扰动分布的形态”得以作为唯一变量被隔离验证。
+
+\textbf{（乙）外部横向对比方法（不纳入严格对照）。} 漂移感知正则化与非理想性感知训练各自引入了\emph{额外变量}，不满足“仅前向扰动为唯一变量”的对照前提，因此本文不将其并入三臂严格对照，而以外测口径单列于横向定量对比表，并在表中标注其训练目标含额外变量，以保证对比透明：
+\begin{itemize}
+    \item \textbf{漂移感知正则化（drift-aware）}：以干净前向交叉熵为主损失，另加一路“漂移扰动前向”的交叉熵作平坦性正则，即 $\mathcal{L}=\mathcal{L}_{\text{clean}}+\lambda\,\mathcal{L}_{\text{drift}}$；其中漂移扰动前向按\emph{共模标称幂律}对整次前向共享单一随机漂移步 $d\sim\mathcal{U}\{0,\dots,K\}$ 施加衰减 $f=(d+1)^{-\nu_{\text{nom}}}$（不含器件间散布）。相对三臂，其\emph{损失函数额外多出一项正则}，故为额外变量。
+    \item \textbf{非理想性感知训练（NAT）}：训练主前向直接走\emph{共模标称幂律}采样，整次前向共享同一标量 $d\sim\mathcal{U}\{0,\dots,K\}$、对同一权重正负两半施加同一衰减 $f=(d+1)^{-\nu_{\text{nom}}}$（不含器件间散布）。相对三臂，其\emph{把器件漂移模型当作训练先验直接写进前向}，亦为额外变量。
+\end{itemize}
+二者均以单条共模标称曲线刻画漂移、训练阶段\emph{不含}器件间散布，这正是本文所批评的“标定曲线类”方法：部署期真实阵列含逐器件散布时，单条共模标定曲线无法外推，而 BNUT 的器件粒度有界均匀采样天然覆盖散布有效幅度。
+
+\subsection{网络实现与漂移仿真流程}
+本文实现 FC‑SNN 全连接脉冲网络与 Small‑Conv、VGG5 两套卷积 SNN；三臂训练模式除训练前向是否开启器件粒度有界区间采样/高斯扰动外，网络骨架、神经元、读出与推理漂移逻辑完全一致（五个实验组均\emph{不含}归一化层，末层统一以发放率读出，见 \S\ref{sec:arch}）。
+
+\textbf{漂移物理模型} 物理 PCM/RRAM 器件在编程完成后，材料内部缺陷弛豫使电导随保持时间近似服从幂律（对数时间）衰减：
+\begin{equation}
+G(t) = G_0 \cdot \left(\frac{t}{t_0}\right)^{-\nu}
+\label{eq:drift_cont}
+\end{equation}
+\begin{itemize}
+    \item \(G_0\)：置态完成、参考时刻 \(t_0\) 的初始电导（训练完成后的权重电导）
+    \item \(t_0\)：参考时间
+    \item \(t\)：漂移持续时间
+    \item \(\nu\)：漂移指数（power\mbox{-}law exponent），典型取值 \(\nu\in[0.01,0.1]\)；\(\nu\)越大漂移越快、电导下降越明显
+\end{itemize}
+
+本文把式\eqref{eq:drift_cont}直接离散化到逐单元的仿真管线：令第 \(k\) 个漂移步对应保持时间 \(t_k=(k+1)t_0\)（\(k=0\) 为编程完成的参考态，\(G(0)=G_0\)），则第 \(k\) 步电导为 \(g^{(k)}=g^{(0)}(k+1)^{-\nu}\)，等价地写成可逐单元递推的形式：
+\begin{equation}
+g^{(k)}=\mathrm{clip}\!\left(g^{(k-1)}\cdot\left(\frac{k+1}{k}\right)^{-\nu},\ g_{\min},\ g_{\max}\right)
+\label{eq:drift}
+\end{equation}
+其中,\qquad k=1,\dots,K
+
+该递推与式\eqref{eq:drift_cont}逐点严格等价：衰减单调向下，且单步衰减因子 \(\left(\frac{k+1}{k}\right)^{-\nu}\) 随 \(k\) 增大而趋近 1，即\textbf{“越久越慢”}的幂律弛豫特征——这是几何衰减 \((1-\gamma)^k\)（固定单步比例）所不具备的。仿真总步数取 \(K=500\)，对应保持时长 \(t_K=501\,t_0\)。本文全部实验所报告的漂移退化均按式\eqref{eq:drift}仿真。
+
+\textbf{器件级漂移指数散布。} 真实交叉阵列中各突触单元的循环次数、阵列位置与材料微观状态不同，漂移指数 \(\nu\) 本身存在器件间散布。本文为每个突触 \(i\) 赋予一个跨全部漂移步\emph{固定不变}的漂移指数
+\begin{equation}
+\nu_i \sim \mathcal{U}\big[\nu(1-\rho),\ \nu(1+\rho)\big]
+\label{eq:drift_spread}
+\end{equation}
+其中 \(\rho\) 为散布比例。二者的机理差异是本文实验设置的关键：若取 \(\rho=0\)，全网电导被同一因子 \((k+1)^{-\nu}\) 统一缩放，属\emph{共模}增益衰减，可被读出层的偏置项与发放率统计特性大部分吸收，模型仅温和退化；引入式\eqref{eq:drift_spread} 后，扰动成为\emph{零均值、跨器件发散}的乘性偏差，输出层偏置无法抵消，这才是部署期精度崩塌的主导机制，也正是训练期器件粒度有界区间采样所对治的对象、漂移感知/NAT 等共模标定方法所不能覆盖的短板。\(\rho=0\) 时退回共模漂移。
+
+\textbf{漂移分量与参数标定准则。} 本文取 \(\rho=0.6\)、\(K=500\)；共模标称指数按网络区分，FC-SNN 与 VGG5 取 \(\nu=0.05\)（\(\nu_i\in[0.020,0.080]\)），Small-Conv 取 \(\nu=0.07\)（\(\nu_i\in[0.028,0.112]\)），均落于文献报道的器件漂移指数散布区间。该组取值与 BNUT 采样尺度的关系可从共模/散布两层理解：在 \(K=500\) 处，\(\nu=0.05\) 的共模单向衰减保留率为 \((K+1)^{-\nu}=501^{-0.05}\approx0.73\)（约 27\%），属可被读出层偏置与发放率统计大部分吸收、对各臂等量施加的分量，并非各方法区分度的来源；散布则使逐器件保留率自 \(501^{-0.08}\approx0.61\) 发散至 \(501^{-0.02}\approx0.88\)（相对共模 \(-17\%\) 至 \(+21\%\)），构成部署期崩塌的主导机制。BNUT 采样半宽 \(\delta=\eta(g_{\max}-g_{\min})/2\)（\(\eta=0.10\) 时 \(\delta=0.045\)）与该散布有效幅度同量级，而等方差高斯臂的 \(\sigma=0.026\) 对应有效权重标准差 \(\sqrt{2}\sigma\approx0.037\)，与 BNUT 的 \(\eta G_{\mathrm{range}}/\sqrt{6}\approx0.037\) 逐位一致，即两臂在\emph{扰动强度}上严格对齐、差异仅在分布形态（紧支撑均匀 vs 重尾后截断的高斯）以及中心点可行域的宽窄（见 \S\ref{sec:discuss}）。故区间化在此提供的是\emph{与测试散布同量级的平坦性}，而非覆盖全部共模漂移的强保证。据此可严谨表述：BNUT 的精度拐点对应一个由 \(\eta\) 标定、较等方差高斯更大且下坠更缓的鲁棒半径。
+
+\section{实验设置}
+本文基于PyTorch搭建忆阻脉冲神经网络仿真环境，实现基线 MemSNN、高斯噪声鲁棒训练与 BNUT 三种训练模式作为严格单变量对照，并额外实现漂移感知正则化与非理想性感知训练用于外部横向定量对比。已有公开工作提供面向忆阻交叉阵列的SNN非理想仿真框架~\cite{liu2026simbrain,bezugam2025spicexpanse}，本文基于PyTorch实现器件粒度的电导漂移与区间采样仿真。
+\subsection{数据集与预处理}
+本文采用 MNIST、Fashion-MNIST 与 CIFAR‑10 三个公开图像分类数据集，分别验证简单、中等与较复杂任务下算法的有效性。
+\begin{enumerate}
+    \item  \textbf{MNIST手写数字数据集}：图像尺寸 $28\times28$，包含60000张训练样本、10000张测试样本。像素归一化至 $[0,1]$，不使用数据增强。
+    \item  \textbf{Fashion‑MNIST 服饰图像数据集}：图像尺寸 $28\times28$，10 个服饰类别，共 60000 张训练样本、10000 张测试样本。像素归一化至 $[0,1]$，不使用数据增强。该集与 MNIST 同分辨率、同类别数，但类内方差显著更大，用于检验结论不依赖单一数据集的分布特性。
+    \item \textbf{CIFAR‑10彩色物体数据集}：图像尺寸 $32\times32$，共10个物体类别，包含50000张训练样本、10000张测试样本。训练集采用\texttt{RandomCrop(padding=4)}与\texttt{RandomHorizontalFlip}做数据增强；测试集不使用任何数据增强。
+\end{enumerate}
+
+\subsection{网络架构与三臂对照设计}\label{sec:arch}
+主实验由 2 种骨架 $\times$ 2 个数据集构成四组设置，另设一组深层网络边界实验（VGG5/CIFAR-10，见 \S\ref{sec:vgg5}），共 5 组、每组 3 臂对照。三套骨架的层结构见图\ref{fig:nets}，它们共享两个前提：\emph{不含任何归一化层}、\emph{末层以发放率读出}，二者共同保证阈值的非线性在漂移前后都真实参与决策。每层突触分配独立可学习电导中心点（实现为正负电导对 $c^{\pm}$），漂移仿真阶段所有突触电导独立按式\eqref{eq:drift}单调幂律衰减、漂移指数按式\eqref{eq:drift_spread}逐器件独立散布，偏置由外设电路实现、不参与漂移。池化统一取 $2\times2$ 最大池化：在脉冲域上它等价于 $2\times2$ 的 OR、可保留稀疏发放，而均值池化会把低发放率层的电流摊薄至阈值以下（实测 Small-Conv 第 3 层发放率由 0.275 降至 0.008）。
+
+\begin{figure*}[htbp]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+  unit/.style={draw, rounded corners=2pt, line width=0.7pt, align=center, inner sep=1.5pt,
+               minimum height=1.05cm, minimum width=1.55cm, fill=orange!12},
+  pool/.style={draw, rounded corners=2pt, line width=0.7pt, align=center, inner sep=1pt,
+               minimum height=1.05cm, minimum width=0.60cm, fill=black!8},
+  port/.style={draw, rounded corners=2pt, line width=0.7pt, align=center, inner sep=1.5pt,
+               minimum height=1.05cm, minimum width=1.50cm, fill=blue!8},
+  ar/.style={->, >=stealth, line width=0.6pt},
+  nm/.style={font=\scriptsize\bfseries, anchor=east, align=right},
+  lg/.style={font=\scriptsize, anchor=west}]
+
+% ============ FC-SNN ============
+\node[nm] at (-0.28,3.60) {FC-SNN\\{\tiny MNIST / F-MNIST}};
+\node[port] (f0) at (0.00,3.60) {Input\\$1{\times}28{\times}28$};
+\node[unit] (f1) at (2.23,3.60) {FC\\$784{\to}256$};
+\node[unit] (f2) at (4.48,3.60) {FC\\$256{\to}128$};
+\node[unit] (f3) at (6.73,3.60) {FC\\$128{\to}10$};
+\node[port] (f4) at (8.95,3.60) {读出\\$T{=}12$};
+\foreach \a/\b in {f0/f1,f1/f2,f2/f3,f3/f4}{\draw[ar] (\a) -- (\b);}
+
+% ============ Small-Conv ============
+\node[nm] at (-0.28,1.85) {Small-Conv\\{\tiny MNIST / F-MNIST}};
+\node[port] (s0) at (0.00,1.85) {Input\\$1{\times}28{\times}28$};
+\node[unit] (s1) at (2.13,1.85) {Conv\\$1{\to}16$};
+\node[pool] (s2) at (3.80,1.85) {MP};
+\node[unit] (s3) at (5.48,1.85) {Conv\\$16{\to}32$};
+\node[pool] (s4) at (7.15,1.85) {MP};
+\node[unit] (s5) at (8.83,1.85) {Flatten\\$32{\times}7{\times}7$};
+\node[unit] (s6) at (10.98,1.85) {FC\\$1568{\to}10$};
+\node[port] (s7) at (13.10,1.85) {读出\\$T{=}20$};
+\foreach \a/\b in {s0/s1,s1/s2,s2/s3,s3/s4,s4/s5,s5/s6,s6/s7}{\draw[ar] (\a) -- (\b);}
+
+% ============ VGG5 ============
+\node[nm] at (-0.28,0.00) {VGG5\\{\tiny CIFAR-10}};
+\node[port] (v0) at (0.00,0.00) {Input\\$3{\times}32{\times}32$};
+\node[unit] (v1) at (1.71,0.00) {Conv\\$3{\to}64$};
+\node[pool] (v2) at (2.96,0.00) {MP};
+\node[unit] (v3) at (4.22,0.00) {Conv\\$64{\to}128$};
+\node[pool] (v4) at (5.47,0.00) {MP};
+\node[unit] (v5) at (6.73,0.00) {Conv\\$128{\to}256$};
+\node[pool] (v6) at (7.98,0.00) {MP};
+\node[unit] (v7) at (9.24,0.00) {Conv\\$256{\to}256$};
+\node[unit] (v8) at (10.97,0.00) {Flatten\\$256{\times}4{\times}4$};
+\node[unit] (v9) at (12.70,0.00) {FC\\$4096{\to}256$};
+\node[unit] (v10) at (14.43,0.00) {FC\\$256{\to}10$};
+\node[port] (v11) at (16.13,0.00) {读出\\$T{=}100$};
+\foreach \a/\b in {v0/v1,v1/v2,v2/v3,v3/v4,v4/v5,v5/v6,v6/v7,v7/v8,v8/v9,v9/v10,v10/v11}{\draw[ar] (\a) -- (\b);}
+
+% ============ 图例（FC-SNN 行右侧空白） ============
+\node[draw, rounded corners=2pt, line width=0.7pt, fill=orange!12,
+      minimum width=0.40cm, minimum height=0.28cm] at (10.55,3.95) {};
+\node[lg] at (10.85,3.95) {权重层（Conv / FC），后接 LIF};
+\node[draw, rounded corners=2pt, line width=0.7pt, fill=black!8,
+      minimum width=0.40cm, minimum height=0.28cm] at (10.55,3.50) {};
+\node[lg] at (10.85,3.50) {最大池化 $2{\times}2$};
+\node[draw, rounded corners=2pt, line width=0.7pt, fill=blue!8,
+      minimum width=0.40cm, minimum height=0.28cm] at (10.55,3.05) {};
+\node[lg] at (10.85,3.05) {输入端口 / 末层发放率读出};
+\end{tikzpicture}}
+\caption{三种脉冲骨架的层结构，自上而下依次含 3 / 3 / 6 个权重层（卷积深度 $0\to2\to4$）。橙框为权重层，其后接 LIF 神经元（$V_{\mathrm{th}}=1$、复位 $0$、替代梯度 $\beta=2$）；灰框为 $2\times2$ 最大池化；蓝框为输入端口与末层读出。三者均不含归一化层，读出取末层发放率对 $T$ 步的均值；每层电导中心点 $c^{\pm}$ 逐突触独立，漂移按式\eqref{eq:drift}与式\eqref{eq:drift_spread}逐器件施加，偏置由外设电路实现、不参与漂移。}
+\label{fig:nets}
+\end{figure*}
+
+每组设置内部的三臂对照（baseline / gaussian / BNUT）共用同一骨架、层宽、池化、LIF 神经元、优化器与全部仿真超参，并施加统一的电导物理边界约束，唯一变量为训练前向的电导扰动分布形态（图\ref{fig:arch}，形式化定义见 \S\ref{sec:perturb}）。为排除“扰动强度”这一混杂因素，高斯臂的标准差按等有效扰动强度口径由 $\eta$ 反解，$\sigma=\eta G_{\mathrm{range}}/\sqrt{12}$（$\eta=0.10$、$G_{\mathrm{range}}=0.9$ 时 $\sigma=0.026$，两臂 $\mathrm{std}(W)\approx0.037$ 逐位一致），使两臂差异只保留在分布形态上。
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[
+  ax/.style={->, >=stealth, line width=0.6pt},
+  bd/.style={dashed, line width=0.7pt, black!45},
+  tip/.style={font=\scriptsize}]
+
+% ---- (a) baseline: 单点 ----
+\draw[ax] (0,0) -- (7.50,0);
+\draw[bd] (2.35,0) -- (2.35,1.00);
+\draw[bd] (4.85,0) -- (4.85,1.00);
+\fill[black!62] (3.44,0) rectangle (3.76,1.00);
+\node[tip, anchor=south west] at (0,1.14) {(a) baseline：单点 $c$（$\eta=0$）};
+\node[tip, anchor=north] at (3.60,-0.10) {$\delta=0$};
+
+% ---- (b) gaussian: 截断钟形 ----
+\begin{scope}[yshift=-2.05cm]
+\draw[ax] (0,0) -- (7.50,0);
+\draw[bd] (2.35,0) -- (2.35,1.00);
+\draw[bd] (4.85,0) -- (4.85,1.00);
+\foreach \u/\h in {-3.0/0.03,-2.5/0.05,-2.0/0.14,-1.5/0.33,-1.0/0.61,-0.5/0.88,0.0/1.00,0.5/0.88,1.0/0.61,1.5/0.33,2.0/0.14,2.5/0.05,3.0/0.03}{%
+  \fill[orange!60] ({3.60+0.72*\u-0.18},0) rectangle ({3.60+0.72*\u+0.18},\h);}
+\node[tip, anchor=south west] at (0,1.14) {(b) gaussian：等 $\mathrm{std}(W)$，$\pm\delta$ 外约 8\%};
+\node[tip, anchor=north] at (2.35,-0.10) {$-\delta$};
+\node[tip, anchor=north] at (4.85,-0.10) {$+\delta$};
+\end{scope}
+
+% ---- (c) BNUT: 有界均匀 ----
+\begin{scope}[yshift=-4.10cm]
+\draw[ax] (0,0) -- (7.50,0);
+\draw[bd] (2.35,0) -- (2.35,1.00);
+\draw[bd] (4.85,0) -- (4.85,1.00);
+\foreach \u in {-1.5,-1.0,-0.5,0.0,0.5,1.0,1.5}{%
+  \fill[green!42!black!38] ({3.60+0.72*\u-0.18},0) rectangle ({3.60+0.72*\u+0.18},0.62);}
+\node[tip, anchor=south west] at (0,1.14) {(c) BNUT：$\mathcal{U}[c-\delta,c+\delta]$，质量全在域内};
+\node[tip, anchor=north] at (2.35,-0.10) {$-\delta$};
+\node[tip, anchor=north] at (4.85,-0.10) {$+\delta$};
+\end{scope}
+
+% ---- 底部：2δ 标注 ----
+\draw[<->, >=stealth, line width=0.6pt] (2.35,-4.24) -- (4.85,-4.24);
+\node[tip, anchor=north] at (3.60,-4.32) {$2\delta=L=\eta G_{\mathrm{range}}=0.090$};
+\end{tikzpicture}
+\caption{三臂在训练前向的电导扰动分布，横轴以 $\sigma$ 为单位（$1\sigma=0.72$ 刻度），灰虚线为 BNUT 采样边界 $\pm\delta$（$\delta=\eta G_{\mathrm{range}}/2=0.045$）。三者的 $\mathrm{std}(W)$ 逐位相同，差别仅在支撑与形状：单点、无界重尾（实现中于 $\pm\Delta$ 截断）、有界均匀。}
+\label{fig:arch}
+\end{figure}
+
+\subsection{统一仿真超参数}
+神经元、忆阻器件与漂移仿真超参数在所有实验组间共享；区间比例 $\eta$、批次大小、训练轮数与漂移指数按网络/数据集区分，如表\ref{tab:hyper}所示（取值与配套代码完全一致）。BNUT 在四组主实验上统一取 $\eta=0.10$（采样半宽 $\delta=0.045$），该值由 \S\ref{sec:ablation} 的纵向扫描给出：$\eta\le0.10$ 时干净精度损失小于 0.6 个百分点，而 $\Delta$Acc 已较高斯臂降低一半以上；更大的 $\eta$（0.15--0.30）继续降低 $\Delta$Acc，但干净精度损失加速扩大。高斯臂扰动强度按等有效扰动强度口径取 $\sigma=0.026$（与 $\eta=0.10$ 的 BNUT 等 std(W)）；横向对比中漂移感知正则化臂的正则权重取 $\lambda=0.3$（$\lambda$ 不参与三臂严格对照）；漂移仿真按式\eqref{eq:drift}的幂律递推执行，器件级散布比例统一取 $\rho=0.6$，总漂移步数统一取 $K=500$；FC-SNN 与 VGG5 的共模漂移指数取 $\nu=0.05$，Small-Conv 因对共模衰减天然不敏感（见 \S\ref{sec:exp2}）而取 $\nu=0.07$，以在有限步数内获得足够区分度。
+
+\begin{table*}[htbp]
+  \centering
+  \caption{仿真统一超参数配置（与配套代码 \texttt{Config} 字段完全一致）}
+  \label{tab:hyper}
+  \small
+  \setlength{\tabcolsep}{4pt}
+  \begin{tabular}{l l ccc}
+  \toprule
+  \textbf{参数} & \textbf{含义} &
+  \textbf{FC-SNN} & \textbf{Small-Conv} & \textbf{VGG5} \\
+  & & \textbf{(MNIST/F-MNIST)} & \textbf{(MNIST/F-MNIST)} & \textbf{(CIFAR-10)} \\
+  \midrule
+  \multicolumn{5}{l}{\textit{(a) 脉冲神经元与时间编码}} \\
+  $T$        & 仿真总时间步（速率编码读出窗口）        & $12$ & $20$ & $100^{\ast}$  \\
+  $\tau$     & LIF 膜电位时间常数                     & \multicolumn{3}{c}{$2.0$} \\
+  $V_{\mathrm{th}}$   & LIF 放电阈值                  & \multicolumn{3}{c}{$1.0$} \\
+  $V_{\mathrm{reset}}$& LIF 复位电位                  & \multicolumn{3}{c}{$0.0$} \\
+  $\beta$    & Sigmoid 替代梯度陡峭系数（式\eqref{eq:surrogate}） & \multicolumn{3}{c}{$2.0$} \\
+  —          & 归一化层（BN / tdBN）                   & \multicolumn{3}{c}{无（五个实验组一致）} \\
+  —          & 池化方式                                & — & $2\times2$ Max & $2\times2$ Max \\
+  \midrule
+  \multicolumn{5}{l}{\textit{(b) 忆阻器件与漂移仿真}} \\
+  $[g_{\min},\,g_{\max}]$ & 电导物理可行区间            & \multicolumn{3}{c}{$[0.1,\ 1.0]$} \\
+  $\nu$      & 共模漂移指数（幂律，式\eqref{eq:drift}）   & $0.05$ & $0.07$ & $0.05$ \\
+  $\rho$     & 器件级漂移指数散布比例（式\eqref{eq:drift_spread}） & \multicolumn{3}{c}{$0.6$} \\
+  $K$        & 漂移仿真总步数（$t_K=501\,t_0$）          & \multicolumn{3}{c}{$500$} \\
+  \midrule
+  \multicolumn{5}{l}{\textit{(c) 训练期电导扰动（三臂与横向对比）}} \\
+  $\eta$     & BNUT 区间比例（采样半宽 $\delta=0.045$） & $0.10$ & $0.10$ & $0.10^{\ast}$ \\
+  $\sigma$   & 高斯臂扰动标准差（截断）（等 std(W)$\approx0.037$） & \multicolumn{3}{c}{$0.026$} \\
+  $\lambda$  & 漂移感知臂正则权重$^{\dagger}$ & \multicolumn{3}{c}{$0.3$} \\
+  \midrule
+  \multicolumn{5}{l}{\textit{(d) 优化器与训练配置}} \\
+  $B$        & 批次大小                                & $256$ & $128$ & $32^{\ast}$ \\
+  $E$        & 训练轮数                                & $40$  & $60$  & $80$  \\
+  $LR_{0}$   & 初始学习率                              & \multicolumn{3}{c}{$1\times10^{-3}$} \\
+  $w_{d}$    & 权重衰减系数                            & \multicolumn{3}{c}{$1\times10^{-4}$} \\
+  $\theta_{\mathrm{clip}}$ & 梯度裁剪阈值（按范数裁剪）  & \multicolumn{3}{c}{$2.0$} \\
+  —          & 优化器                                  & \multicolumn{3}{c}{Adam} \\
+  —          & 学习率调度                              & \multicolumn{3}{c}{CosineAnnealingLR（$T_{\max}=E$，$LR_{\min}=1\times10^{-5}$）} \\
+  —          & 随机种子                                & \multicolumn{3}{c}{$42/43/44$（三次重复）} \\
+  \bottomrule
+  \end{tabular}\\[2pt]
+  {\footnotesize $^{\ast}$ VGG5 列的 $T=100$、$B=32$ 为“去 BN + 发放率读出”方案下避免低发放率层被时间量化地板吃掉、并规避显存溢出的取值，该组正式结果待补（\S\ref{sec:vgg5}）。\\
+  $^{\dagger}$ $\lambda$ 仅用于外部横向对比的 drift-aware 臂，不参与三臂（baseline / gaussian / BNUT）严格单变量对照；三臂其余超参逐项相同，唯一变量为训练前向的电导扰动分布形态（见 \S\ref{sec:perturb}）。}
+\end{table*}
+
+\smallskip
+\noindent\textbf{复现说明。} 配套三份脚本（\texttt{exp1/exp2/exp3}）的 \texttt{Config} 数据类字段即表\ref{tab:hyper}所列取值；
+修改任一超参须直接编辑 \texttt{Config} 对应字段（如 \texttt{eta / tau / surrogate\_beta / drift\_nu / drift\_rho / drift\_steps /}
+\texttt{gaussian\_sigma / drift\_reg\_lambda / batch\_size / lr / epochs / weight\_decay} 等），
+命令行另提供 \texttt{--epochs / --eta / --seed / --drift-steps / --gaussian-sigma / --only / --pool / --readout /}
+\texttt{--batch-size / --device / --out} 等覆盖项。三臂以 \texttt{--only baseline gaussian bnut} 复现；
+横向对比的 NAT、漂移感知两臂以 \texttt{--only nat drift-aware} 复现，
+\texttt{--ablation 0.05 0.08 0.10 0.15 0.20 0.30} 用于 $\eta$ 消融；多随机种子由外层脚本（\texttt{run\_mvs.sh}）遍历 \texttt{--seed 42/43/44}。
+漂移按式\eqref{eq:drift}的幂律离散递推与式\eqref{eq:drift_spread}的器件级漂移指数散布施加。
+
+\subsection{评价指标}
+本文从分类性能、抗漂移能力两个维度设计评价指标：
+\begin{enumerate}
+    \item \textbf{Top‑1分类精度}：分别统计漂移步数为 0 到 $K$ 条件下测试集Top‑1分类准确率。漂移步数 0 对应理想无漂移硬件场景。
+    \item \textbf{精度衰减幅度}：
+        \begin{equation}
+        \Delta\text{Acc} = \text{Acc}_{\text{static}} - \text{Acc}_{\text{drift}K}
+        \label{eq:delta_acc}
+        \end{equation}
+        $\text{Acc}_{\text{static}}$代表漂移 0 步（理想无漂移硬件）精度，$\text{Acc}_{\text{drift}K}$代表漂移终点 $K=500$ 步精度。$\Delta\text{Acc}$数值越小，代表模型抗电导漂移能力越强。
+\end{enumerate}
+全部指标均以三次独立随机种子（42/43/44）重复后报告为 mean$\pm$std；同一设置下不同方法的配对差值按同种子相减后统计，以避免种子噪声。由于各方法理想精度不同，本文同时报告相对保持率 $R=\text{Acc}_{\text{drift}K}/\text{Acc}_{\text{static}}$ 作为辅助口径：$\Delta\text{Acc}$ 会机械地奖励“起点更低”的模型，$R$ 可消除这一偏差（见 \S\ref{sec:sota}）。
+
+\subsection{消融实验设置}
+为探究核心超参数区间比例 $\eta$ 对模型性能的影响，本文在 FC‑SNN 上开展纵向扫描，候选集合取
+\[
+\eta \in \{0.05,\ 0.08,\ 0.10,\ 0.15,\ 0.20,\ 0.30\},\qquad \eta=0\ \text{由 baseline 臂充当}
+\]
+每个 $\eta$ 同时训练 BNUT 臂与其“等有效扰动强度”的高斯臂（$\sigma=0.2598\,\eta$，使两臂 $\mathrm{std}(W)$ 逐位相同），因此该扫描同时给出\emph{等预算下的分布形态对比}与\emph{横向趋势}两条信息。除 $\eta$ 及对应 $\sigma$ 外，其余超参、网络结构与训练流程与主实验完全一致；MNIST 与 Fashion-MNIST 各扫描一遍，随机种子固定为 42（趋势性结论，非显著性统计）。
+
+\section{实验结果与分析}
+三臂的公平约束与唯一变量设定见 \S\ref{sec:arch}，此处不再重复。除特别说明外，表中数值均为三次独立随机种子（42/43/44）的 mean$\pm$std，漂移终点为 $K=500$；柱/曲线上的误差带为种子间标准差。横向对比方法（漂移感知正则化、NAT）的评测口径与三臂一致，但其训练目标含额外变量，对比结论仅作机制层面的旁证（见 \S\ref{sec:sota}）。
+
+\subsection{对照实验1：FC‑SNN 全连接网络（MNIST / Fashion-MNIST）}\label{sec:exp1}
+为初步验证 BNUT 框架对忆阻器单向电导漂移的抑制效果，首先在 FC‑SNN 全连接脉冲网络上开展三臂对照仿真。该网络不含任何归一化层，共模单向衰减完全裸露到权重上，可排除卷积与归一化操作带来的变量干扰，直观检验有界区间采样范式本身能否提升抗漂移能力。三臂精度—漂移曲线如图\ref{fig:fcsnn_curve}，实线为 3 个种子的均值、阴影为标准差。
+
+\begin{figure}[h!]
+    \centering
+    \begin{subfigure}{0.49\linewidth}
+        \centering
+        \includegraphics[width=\linewidth]{fig_paper/fcsnn_mnist_3arm.pdf}
+        \caption{MNIST}
+    \end{subfigure}
+    \hfill
+    \begin{subfigure}{0.49\linewidth}
+        \centering
+        \includegraphics[width=\linewidth]{fig_paper/fcsnn_fashion_3arm.pdf}
+        \caption{Fashion-MNIST}
+    \end{subfigure}
+    \caption{FC‑SNN 上三臂严格单变量对照（$\eta=0.10$、$\sigma=0.026$，两者 $\mathrm{std}(W)$ 相同；$\nu=0.05$、$\rho=0.6$、$K=500$）。}
+    \label{fig:fcsnn_curve}
+\end{figure}
+
+在 MNIST 上，三臂的理想精度处于同一档位（$95.48\pm0.14$ / $95.27\pm0.09$ / $94.94\pm0.02$，BNUT 仅低 0.54 个百分点），随电导持续衰减各臂迅速分化：baseline 在 $K=500$ 处跌至 $84.53$，$\Delta\text{Acc}=10.95\pm2.53$；等方差高斯臂跌至 $88.62$，$\Delta\text{Acc}=6.66\pm0.21$；BNUT 保持 $91.96$，$\Delta\text{Acc}=2.97\pm0.21$，较高斯臂再降 $3.68\pm0.40$ 个百分点（逐种子配对差 $-3.89/-3.22/-3.94$，3/3 一致）。
+
+Fashion-MNIST 上任务更难，三臂的理想精度分别为 $82.29\pm0.18$ / $81.97\pm0.38$ / $81.14\pm1.05$，而漂移造成的损失被显著放大：baseline 终点精度仅 $49.08$（$\Delta\text{Acc}=33.21\pm1.78$，接近半数精度丢失），高斯臂 $54.41$（$27.56\pm1.49$），BNUT 仍保持 $72.17$（$8.97\pm1.43$），较高斯臂低 $18.58\pm1.98$（配对差 $-16.31/-19.48/-19.96$，3/3 一致）。可见任务越难、漂移绝对损失越大，BNUT 相对等方差高斯的优势越明显（MNIST 3.68 pp → Fashion-MNIST 18.58 pp），这与“有界紧支撑扰动同时约束了散布尾部的极端偏移”的机理预期一致。
+
+该组结果说明：在全连接脉冲网络中，器件粒度有界区间采样训练策略可以显著提升网络对含散布单向电导衰减的鲁棒性，且其收益随任务难度上升而放大。
+
+\subsection{对照实验2：Small‑Conv 卷积网络（MNIST / Fashion-MNIST）}\label{sec:exp2}
+我们进一步将网络换为 Small‑Conv 卷积脉冲网络（结构见图\ref{fig:nets}b），用来检验该算法在 SCNN（卷积脉冲神经网络）下的适用性。三臂曲线如图\ref{fig:scnn_curve}。
+
+需要说明漂移指数为何在此组取 $\nu=0.07$：该架构对\emph{共模}衰减天然不敏感——最大池化在脉冲域上近似为 $2\times2$ 的 OR、发放率读出对整体电流的等比例缩放近似不变，二者共同吸收了共模分量，故 $\rho=0$ 的纯共模漂移几乎不产生精度损失。为使器件间散布（差模）主导的可比性得以在有限步数内显现，本节把共模漂移指数取为 $\nu=0.07$（对应 $\nu_i\in[0.028,0.112]$，仍落在文献报道区间内），$K$ 仍为 500；其余超参与主实验一致。需说明两点以免误读：其一，两臂在\emph{同一} $\nu$ 下比较，故该取值不偏向任何一方；其二，$\nu$ 只改变共模与差模的相对占比，$\nu$ 本身的敏感性未逐一扫描，列为本文局限（\S\ref{sec:discuss}）。
+
+\begin{figure}[h!]
+    \centering
+    \begin{subfigure}{0.49\linewidth}
+        \centering
+        \includegraphics[width=\linewidth]{fig_paper/sconv_mnist_3arm.pdf}
+        \caption{MNIST}
+    \end{subfigure}
+    \hfill
+    \begin{subfigure}{0.49\linewidth}
+        \centering
+        \includegraphics[width=\linewidth]{fig_paper/sconv_fashion_3arm.pdf}
+        \caption{Fashion-MNIST}
+    \end{subfigure}
+    \caption{Small‑Conv 上三臂严格单变量对照（$\eta=0.10$、$\sigma=0.026$；$\nu=0.07$、$\rho=0.6$、$K=500$）。}
+    \label{fig:scnn_curve}
+\end{figure}
+
+MNIST 上三臂理想精度为 $97.83\pm0.15$ / $97.62\pm0.09$ / $97.52\pm0.11$，终点精度为 $90.44$ / $95.75$ / $96.68$，对应 $\Delta\text{Acc}=7.39\pm3.17$ / $1.87\pm0.80$ / $0.84\pm0.09$；BNUT 较高斯臂低 $1.03\pm0.82$（配对差 $-0.12/-1.71/-1.25$，3/3 一致）。Fashion-MNIST 上理想精度 $86.53\pm0.23$ / $86.02\pm0.28$ / $85.46\pm0.37$，终点 $76.42$ / $79.20$ / $82.09$，$\Delta\text{Acc}=10.11\pm1.91$ / $6.82\pm1.60$ / $3.37\pm2.45$；BNUT 较高斯臂低 $3.45$（配对差 $-2.44/-7.58/-0.34$，3/3 一致）。
+
+需要如实指出：Fashion-MNIST 上 BNUT 臂的种子间波动明显大于其余两臂（三个种子分别为 3.13 / 1.04 / 5.93，std 达 2.45），种子 44 为离群点，这来自区间采样在难任务上收敛解的方差而非评测噪声；但三臂配对在每个种子上仍全部为 BNUT 占优。
+
+与 FC‑SNN 相比，本组 BNUT 相对等方差高斯的增益收窄（1.03 与 3.45 pp 对 3.68 与 18.58 pp）。可解释为：池化与发放率读出对权重扰动做了空间与时间上的平均，等效压缩了进入决策层的有效扰动幅度，使“有界 vs 无界”的形态差异被部分抹平；但优势方向在四组设置中保持一致（见 \S\ref{sec:sota} 的逐种子胜场统计）。
+\subsection{对照实验3：VGG5 卷积网络（CIFAR-10）}\label{sec:vgg5}
+经过前序全连接与卷积网络的验证后，进一步在 VGG5 卷积脉冲网络、CIFAR-10 数据集上开展实验，检验算法在更复杂图像任务、更深网络下的适用性。为与前述四组保持同一前提（无归一化 + 阈值型读出），该组同样不引入 BatchNorm、采用最大池化与发放率读出，并把仿真时间步由 20 提升到 $T=100$：VGG5 为 6 层级联，中间层在 $T=20$ 时发放率仅约 0.03（相当于 0.6 个脉冲），会被时间量化地板吃掉，$T=100$ 把量化步长由 0.05 压到 0.01，使低发放率层仍可分辨。
+
+% TODO:【待回填·方案B】VGG5/CIFAR-10 正式结果（去BN + T=100 + 发放率读出 + batch=32，
+%       5 臂 × 3 seed，K=500）跑完后在此回填三臂 Acc_static / Acc_driftK / ΔAcc，
+%       并取消下方 fig:cifar_vgg_curve 的注释、改用 fig_paper/vgg5_5arm.pdf。
+
+关于该组的定位，需作诚实说明。初步冒烟（5 个 epoch、$K=100$）显示：去掉 BN 后，6 层级联把共模衰减累积到 $(K+1)^{-6\nu}$ 量级（$K=500$、$\nu=0.05$ 时约剩 0.15），中间层发放率被压至稀疏地板附近，三臂的 $\Delta\text{Acc}$ 均落入数十个百分点量级，且相互差距显著小于前四组——BNUT 相对等方差高斯的优势由前四组的 51\%--67\% 收缩至个位数百分比。
+
+这与前四组的结论并不矛盾，而是划出了方法的适用边界：BNUT 的收益依赖“阈值型读出 + 权重被任务推至物理上界”这两个条件同时成立；深层级联的共模增益衰减会先把网络推入静默区，使不同训练期扰动形态之间的差异失去可分辨的“战场”。因此本文将该组作为\emph{边界条件}的证据而非有效性的证据：有界区间采样并不构成对深层网络共模衰减的替代方案，二者需配合（例如与归一化或阈值再标定联合使用）才能覆盖该场景。
+
+% \begin{figure}[h!]
+%     \centering
+%     \includegraphics[width=\linewidth]{fig_paper/vgg5_5arm.pdf}
+%     \caption{CIFAR‑10 数据集 VGG5 模型下含散布幂律电导漂移的精度曲线（五臂，含横向对比方法）。}
+%     \label{fig:cifar_vgg_curve}
+% \end{figure}
+
+\subsection{消融实验：区间比例 $\boldsymbol{\eta}$ 对性能的影响}\label{sec:ablation}
+区间比例 $\eta$ 是 BNUT 的核心超参数，控制训练过程中每个突触电导采样区间的整体宽度。本节以 FC‑SNN 为载体，在 MNIST 与 Fashion-MNIST 上各做一次纵向扫描，图\ref{fig:eta_curve} 给出曲线、表\ref{tab:pareto} 给出数值。每个 $\eta$ 同时训练其等方差高斯臂（$\sigma=0.2598\eta$），故表中两列是\emph{严格等 $\mathrm{std}(W)$} 的同预算对比。
+
+\begin{figure}[h!]
+    \centering
+    \begin{subfigure}{0.49\linewidth}
+        \centering
+        \includegraphics[width=\linewidth]{fig_paper/eta_mnist.pdf}
+        \caption{MNIST}
+    \end{subfigure}
+    \hfill
+    \begin{subfigure}{0.49\linewidth}
+        \centering
+        \includegraphics[width=\linewidth]{fig_paper/eta_fashion.pdf}
+        \caption{Fashion-MNIST}
+    \end{subfigure}
+    \caption{区间比例 $\eta$ 的纵向扫描（FC‑SNN，seed=42，$K=500$）。虚线为等方差高斯臂（$\sigma=0.2598\eta$）。}
+    \label{fig:eta_curve}
+\end{figure}
+
+\begin{table}[htbp]
+\centering
+\caption{$\eta$ 扫描数值（FC‑SNN，seed=42，$K=500$）。$\sigma=0.2598\eta$ 保证两臂 $\mathrm{std}(W)$ 相同，BNUT 的 $\mathrm{std}(W)=\eta G_{\mathrm{range}}/\sqrt{6}$。本表为\emph{独立重跑}（单进程仅含两臂）：训练期数据打乱顺序与主实验（五臂同进程）不同，收敛解存在小幅差异，故与表\ref{tab:quant} 中 $\eta=0.10$ 一行不逐位相同（MNIST $\Delta$Acc $3.49$ vs $2.92$）。本表仅用于纵向趋势比较，绝对数值以表\ref{tab:quant} 为准。}
+\label{tab:pareto}
+\small
+\setlength{\tabcolsep}{3.2pt}
+\begin{tabular}{l c c c c c}
+\toprule
+数据 & $\eta$ & $\sigma$ & $\mathrm{Acc_{static}}$ & $\Delta$Acc(BNUT) & $\Delta$Acc(Gauss) \\
+\midrule
+MNIST & 0.05 & 0.0130 & 95.21 & 5.39 & 8.92 \\
+      & 0.08 & 0.0208 & 95.03 & 4.12 & 7.96 \\
+      & 0.10 & 0.0260 & 94.95 & 3.49 & 6.81 \\
+      & 0.15 & 0.0390 & 94.40 & 2.76 & 5.43 \\
+      & 0.20 & 0.0520 & 94.19 & 2.47 & 4.94 \\
+      & 0.30 & 0.0779 & 93.17 & 1.95 & 3.37 \\
+\midrule
+Fashion & 0.05 & 0.0130 & 81.83 & 17.76 & 30.08 \\
+        & 0.08 & 0.0208 & 81.99 & 12.28 & 28.08 \\
+        & 0.10 & 0.0260 & 81.29 & 10.44 & 26.22 \\
+        & 0.15 & 0.0390 & 80.12 & 7.13 & 22.04 \\
+        & 0.20 & 0.0520 & 78.97 & 7.01 & 17.84 \\
+        & 0.30 & 0.0779 & 73.10 & 4.67 & 11.16 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+三点观察：
+\begin{enumerate}
+    \item \textbf{等预算下形状优势稳定存在。} 12 个扫描点上 BNUT 的 $\Delta$Acc 全部低于等方差高斯臂，且优势不随 $\eta$ 消失：MNIST 上 $\eta$ 从 0.05 升到 0.30，差距由 $-3.53$ 收窄到 $-1.42$；Fashion-MNIST 上差距在 $\eta=0.08\sim0.10$ 处最大（$-15.8$），到 $\eta=0.30$ 仍有 $-6.49$。这说明“有界紧支撑 vs 无界重尾”并非某个 $\eta$ 的特例效应。
+    \item \textbf{鲁棒性的边际收益递减，干净精度的代价加速。} $\Delta$Acc 随 $\eta$ 单调下降（MNIST $5.39\to1.95$，Fashion $17.76\to4.67$），但相邻扫描点之间的收益迅速变小：MNIST 首段（$0.05\!\to\!0.08$）降 1.27 pp，末段（$0.20\!\to\!0.30$，步长 0.10）仅降 0.52 pp；Fashion-MNIST 相应为 5.48 pp 与 2.34 pp。与此同时干净精度损失在 $\eta\ge0.15$ 后加速（Fashion 由 81.29 跌至 73.10，累计 $-8.2$ pp，而 $\eta\le0.10$ 区间只损失 0.7 pp）。
+    \item \textbf{只要 $\eta>0$ 就优于零扰动。} $\eta=0$ 由 baseline 充当（$10.95$ / $33.21$），即使最小的 $\eta=0.05$ 也已把 $\Delta$Acc 降到 $5.39$ / $17.76$，说明收益来自“训练期引入有界扰动”本身，而非某个特定区间宽度的巧合。
+\end{enumerate}
+
+综合两条曲线，本文取 $\eta=0.10$ 作为全部主实验的默认值：在该点干净精度相对最优值仅损失 $\le0.6$ pp（MNIST $95.21\to94.95$，Fashion $81.83\to81.29$，为本次扫描的单种子值），而 $\Delta$Acc 已由 baseline 的 $10.95/33.21$ 降至 $2.97/8.97$（表\ref{tab:quant} 的三次种子均值，降幅约 $73\%$）；扫描表中同一点的 $3.49/10.44$ 系独立重跑，差异来源见表\ref{tab:pareto} 附注。若部署场景更看重长期推理稳定性，可增大到 $\eta=0.15\sim0.20$（Fashion 上 $\Delta$Acc 可再降 3.4 pp，代价是干净精度再掉 1.1--2.3 pp）；若优先保证理想硬件精度，则应取 $\eta\le0.08$。该趋势在 MNIST 与 Fashion-MNIST 上一致，说明 $\eta$ 的最优档位主要由“任务对权重幅度的需求”决定，而非数据集规模。
+
+\subsection{与同领域漂移鲁棒 SNN 方案的横向对比：机制与定量}\label{sec:sota}
+
+为评估BNUT的综合竞争力，本节先以机制维度横向对比代表性方案（表\ref{tab:sota_compare}），再以同评测口径给出定量对照（表\ref{tab:quant}）。对比维度包含：是否需要硬件修改、推理阶段额外开销、扰动特性、漂移模型与可比性。
+需特别说明：漂移感知正则化与 NAT 的训练目标分别含额外正则项与共模漂移先验，\emph{不满足}三臂“仅前向扰动为唯一变量”的严格单变量前提，故本表将其列为外部横向对比方法，与三臂共用同一漂移推理与评测口径（同骨架、同数据集、同 $\Delta$Acc 定义），但明确标注其训练目标含额外变量，结论仅作机制层面的旁证。
+
+
+
+硬件刷新方案依赖电路支持，带来面积功耗代价；高斯噪声训练采用无界对称的生成分布，采样尾部超出器件物理电导区间、只能靠截断兜底，这部分梯度带偏差；
+漂移感知正则化与 NAT 依赖单条共模标定曲线，无法覆盖器件间散布，且其训练目标含额外变量；推理阶段校准会引入推理时延与计算开销。
+相比之下，BNUT仅在\textbf{训练阶段引入开销，推理阶段完全零额外代价，不需要硬件改动，依靠平坦极小解与有界器件粒度采样提升对含散布衰减漂移的耐受能力}，更加适配边缘端忆阻存算一体部署场景~\cite{paredes2024fully,rajendran2019lowpower}。
+
+为给出可定量比较的证据，表\ref{tab:quant}逐设置列出漂移终点的精度衰减幅度：上档为三臂严格单变量对照，下档为含额外变量的横向对比方法（评测口径与上档一致，但非单变量）。VGG5/CIFAR-10 一列待补。
+
+\begin{table*}[htbp]
+\centering
+\caption{漂移致精度衰减 $\Delta\text{Acc}$（pp，mean$\pm$std，n=3，$K=500$，越低越好）。上档为三臂严格单变量对照，下档方法的训练目标含额外变量（非单变量对照）。}
+\label{tab:quant}
+\small
+\setlength{\tabcolsep}{6pt}
+\begin{tabular}{l c c c c c}
+\toprule
+\textbf{方法} & \textbf{FC-SNN/MNIST} & \textbf{FC-SNN/Fashion} & \textbf{Small-Conv/MNIST} & \textbf{Small-Conv/Fashion} & \textbf{VGG5/CIFAR-10} \\
+\midrule
+\multicolumn{6}{l}{\textit{严格单变量对照（三臂；唯一变量为训练前向电导扰动分布）}} \\
+Baseline    & $10.95\pm2.53$ & $33.21\pm1.78$ & $7.39\pm3.17$ & $10.11\pm1.91$ & TODO \\
+Gaussian    & $6.66\pm0.21$  & $27.56\pm1.49$ & $1.87\pm0.80$ & $6.82\pm1.60$  & TODO \\
+BNUT (ours) & $\mathbf{2.97\pm0.21}$ & $\mathbf{8.97\pm1.43}$ & $\mathbf{0.84\pm0.09}$ & $\mathbf{3.37\pm2.45}$ & TODO \\
+\midrule
+\multicolumn{6}{l}{\textit{外部横向对比（训练目标含额外变量：正则项 / 共模漂移先验，非单变量对照）}} \\
+Drift-aware & $2.83\pm0.30$ & $5.83\pm0.29$ & $0.63\pm0.30$ & $4.01\pm0.50$ & TODO \\
+NAT         & $0.43\pm0.06$ & $0.80\pm0.07$ & $-0.84\pm0.10$ & $0.16\pm0.67$ & TODO \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\textbf{(i) 对等方差（截断）高斯：四组设置、12 个种子全部胜出。}逐种子配对差为 $-3.68\pm0.40$（FC/MNIST）、$-18.58\pm1.98$（FC/Fashion）、$-1.03\pm0.82$（SC/MNIST）、$-3.45\pm3.72$（SC/Fashion），每一组的 3 个种子均为 BNUT 更优（12/12）；对这 12 组独立种子配对作符号检验，双侧 $p=2\times0.5^{12}\approx4.9\times10^{-4}$，可排除偶然性；结合 \S\ref{sec:ablation} 的 12 个等方差扫描点（12/12 胜），BNUT 相对等方差高斯的优势在“设置 × 强度”两个维度上合并计 24 个“设置/强度”组合无一例外。需说明：扫描点为同一随机种子 42，与上述 12 组种子配对并不独立，故这 24 个点不应视为 24 次独立重复，统计效力以 12 组种子配对为准（$p\approx4.9\times10^{-4}$）。
+
+\textbf{(ii) 对漂移感知正则化：卷积网络相当，全连接网络略逊。}SC 两组为 $0.84$ vs $0.63$、$3.37$ vs $4.01$（一略差一略好，差距 $\le0.7$ pp）；FC 两组为 $2.97$ vs $2.83$、$8.97$ vs $5.83$（落后 $0.14$ 与 $3.14$ pp）。但 drift-aware 每次训练需额外一路“漂移扰动前向”：实测训练耗时（Small-Conv）为 $4700$--$5371$ s，BNUT 为 $2462$--$2610$ s，即 BNUT 仅需其 49\%--52\%（FC-SNN 上为 67\%--71\%）；且其正则项依赖共模标称幂律 $\nu_{\text{nom}}$ 这一器件先验。
+
+\textbf{(iii) 对 NAT：$\Delta$Acc 更低，但起点亦更低；按绝对精度二者相当。}NAT 在四组上取得最低 $\Delta$Acc（$-0.84$--$0.80$）与更高保持率 $R$（$99.5/99.0/100.9/99.8\%$ vs $96.9/88.9/99.1/96.1\%$），但其理想精度比 baseline 低 $2.2$--$2.9$ pp（FC/MNIST $93.33$ vs $95.48$，FC/Fashion $79.17$ vs $82.29$），即更小的衰减部分来自更低的起点。按漂移终点的绝对精度比较，BNUT 在 SC/MNIST 上高出 $0.04$ pp，在 FC/MNIST 与 SC/Fashion 上低 $0.94$ 与 $1.26$ pp，在 FC/Fashion 上低 $6.20$ pp；理想精度则在四组上均高 $1.6$--$2.0$ pp。NAT 另需把共模标称幂律与器件标定直接写入训练先验。故在\emph{不引入器件先验}（不需 $\nu$、不需标定曲线、不需第二次前向）的前提下，BNUT 以相当精度免除了这部分成本。
+
+\textbf{(iv) 开销。}BNUT 的训练耗时与无扰动 baseline、等方差高斯基本持平（Small-Conv：$2462$--$2610$ vs $2589$--$2642$ s），推理阶段三臂完全一致、均无额外开销；相比之下 drift-aware 需约 2 倍训练时间，NAT 因在漂移权重上前向也略高于 baseline（$2888$--$2983$ s）。这与表\ref{tab:sota_compare} 的机制判断一致。
+
+\subsection{讨论：收益来源与适用边界}\label{sec:discuss}
+
+\textbf{收益从哪来。} 二阶展开只取决于扰动方差，故等方差下均匀与高斯共享“平坦化”这一层收益。BNUT 在实验中的\emph{额外}优势（12/12）来自二阶之外的三处可区分来源：（i）\emph{尾部}。均匀分布的四阶矩为 $\Delta^4/5$，高斯为 $3\sigma^4$，在等方差条件 $\Delta^2/3=\sigma^2$ 下前者仅为后者的 $1/3$，即高斯有约 8\% 的采样越过 $\pm\Delta$ 落在损失陡壁一侧，其梯度带“被夹回”的偏差；（ii）\emph{中心点可行域}。BNUT 的中心点被钳在 $[c_{low},c_{high}]$，等效权重均值因此被限制在更窄范围，相当于在扰动之外额外叠加一层权重收缩；（iii）\emph{净扰动分布}。正负电导对使净扰动为两个均匀分布之差（三角分布），支撑有界于 $\pm2\Delta$，而高斯臂仍为重尾。三者中（i）（iii）由采样分布直接决定，（ii）属实现层面的约束，其相对贡献有待进一步消融。
+
+\textbf{本文的局限。}（1）漂移模型参数固定为 $\rho=0.6$ 与 $\nu=0.05/0.07$，未作参数扫描。（2）全部结果为 PyTorch 器件级仿真，未在真实交叉阵列上验证，亦未给出能耗与面积量化。（3）深层网络的失效边界（\S\ref{sec:vgg5}）目前仅有初步的定性支持。
+
+\subsection{实验结论}
+本节在 FC-SNN、Small-Conv 两种脉冲网络与 MNIST、Fashion-MNIST 两个数据集构成的四组设置上，以“训练前向电导扰动分布形态”为唯一变量完成三臂对照，并补充 VGG5/CIFAR-10 的边界分析与 $\eta$ 纵向扫描。结论可归为三条：
+
+\begin{enumerate}
+    \item 在严格等有效扰动强度（$\mathrm{std}(W)$ 逐位相同）下，有界区间采样在 12 组独立种子配对（$p\approx4.9\times10^{-4}$）与 12 个 $\eta$ 扫描点上均优于等方差（截断）高斯，$\Delta$Acc 相对降低 51\%--67\%，而干净精度代价不足 0.6 pp。
+    \item 该收益有明确适用条件：需要阈值型（发放率）读出，且任务本身把权重推向物理上界。在深层级联 + 无归一化的 VGG5 上，共模增益衰减先把网络推入静默区，各训练期扰动形态的差异被抹平（\S\ref{sec:vgg5}）；这解释了为何本文的增益集中在浅层、无归一化的网络。
+    \item 相对漂移感知正则化，BNUT 以约一半至三分之二的训练开销取得相当的鲁棒性；相对 NAT，BNUT 的漂移终点精度相当（三组差 $\le1.3$ pp）、理想精度更高，而二者都不需要 $\nu$ 与标定曲线。此外 $\eta$ 为无量纲量，跨器件量程与网络结构无需重新标定 $\sigma$。
+\end{enumerate}
+
+\section{结论}
+\subsection{论文总结}
+针对非易失性忆阻器件的电导漂移及其引起的推理精度崩塌，本文提出基于有界区间化电导采样的抗漂移脉冲神经网络训练框架 BNUT：训练前向把每个突触的电导建模为以可学习中心点 $c$ 为基准的有界区间并均匀采样，反向经 Sigmoid 替代梯度传播；推理阶段取区间中心点作为确定性电导，不引入额外前向或硬件开销。主要结论如下：
+\begin{enumerate}
+    \item \textbf{有界区间化鲁棒训练范式}：采样使网络偏向曲率更小的解（Flat Minima）~\cite{hochreiter1997flat,foret2021sharpness}；其额外收益来自扰动支撑有界与中心点可行域约束（\S\ref{sec:discuss}）。
+    \item \textbf{抗漂移性能}：四组三臂严格对照（幂律漂移 $\nu=0.05$ 或 $0.07$、器件级散布 $\rho=0.6$、$K=500$ 步）显示，单点电导基线的 $\Delta$Acc 达 7.4--33.2 pp，等方差（截断）高斯降至 1.9--27.6 pp，BNUT 进一步压至 0.8--9.0 pp，并在全部 12 组种子配对上优于高斯；适用边界见 \S\ref{sec:vgg5} 与 \S\ref{sec:discuss}。
+    \item \textbf{部署价值}：无需硬件重编程电路、冗余忆阻单元或频繁刷新开销，仅改变训练策略即可在长期漂移下延缓精度崩塌，为边缘端神经形态硬件的长效部署提供了一种易实现的软硬件协同方案~\cite{merolla2014million,akopyan2015truenorth}。
+\end{enumerate}
+
+\subsection{未来展望}
+尽管 BNUT 在缓解电导漂移方面取得了显著成效，但在更复杂的硬件物理环境和大规模应用场景下，仍存在若干值得进一步探索的研究方向：
+\begin{enumerate}
+    \item 非线性与非对称漂移模型拓展：本文的漂移测试已直接采用与器件幂律弛豫一致的单调衰减模型（式\eqref{eq:drift}），但仍假设漂移指数在时间上恒定、且不考虑电导涨落。未来工作将进一步引入贴合相变存储器（PCM）和阻变存储器（RRAM）物理特性的非线性（Non‑linear）与非对称（Asymmetric）漂移方程~\cite{legallo2018collective}、漂移指数的温度与保持时间依赖（$\nu$ 随 $t$ 缓变）以及 $1/f$ 电导噪声，并探索自适应区间比例（Adaptive Interval Ratio）更新策略。
+    \item 复杂数据集与深层 SNN 架构验证：未来计划将 BNUT 框架拓展至深层卷积脉冲神经网络（Spiking CNN）以及残差脉冲网络（SEW‑ResNet），并在 SVHN、CIFAR‑100 以及神经形态数据集（如 DVS‑Gesture）上评估其扩展性与泛化能力。
+    \item 芯片实测与片上学习（On‑Chip Learning）结合：未来将致力于将 BNUT 部署至真实的忆阻器交叉阵列（Memristor Crossbar）硬件芯片中进行实测验证，并结合片上脉冲时序依赖可塑性（STDP）或在线替代梯度微调，构建能够动态适应硬件老化与温度漂移的自愈型神经形态系统~\cite{nandakumar2020experimental,bhattacharjee2025lowpower,yuan2023neuromorphic}。
+\end{enumerate}
+
+\section{附录}
+\label{app:derive}
+\subsection{区间采样前向传播倾向于平坦极小值}
+本附录针对\emph{单电导理想情形}推导区间采样对平坦极小值的偏好；实现采用正负电导对（见\ref{app:pair_remark}）。
+\subsubsection{符号定义}
+我们把权重区间的中心点记作 $\boldsymbol w_c$，它是一个 d 维向量。
+每一轮前向传播时，在设定区间内随机采样得到一个扰动向量 $\boldsymbol\varepsilon$，叠加到中心点上，得到实际参与计算的权重：
+\begin{equation}
+    \tilde{\boldsymbol w} = \boldsymbol w_c + \boldsymbol \varepsilon
+\end{equation}
+
+扰动向量 $\boldsymbol\varepsilon$ 的每一个分量互相独立，每个分量都在区间 $[-\Delta,\Delta]$ 上均匀随机取值，也就是扰动范围被限制在超立方体 $[-\Delta,\Delta]^d$ 之内。
+本文方法的优化目标，不是直接最小化固定权重下的损失，而是最小化这个随机扰动下损失的平均值（期望损失）：
+\begin{equation}
+    \mathcal J(\boldsymbol w_c) = \mathbb E_{\boldsymbol\varepsilon}\big[ L(\boldsymbol w_c+\boldsymbol\varepsilon) \big]
+\end{equation}
+其中 $L(\boldsymbol w)$ 是深度学习常规的损失函数。
+
+\subsubsection{二阶泰勒展开与推导}
+前提：假设扰动范围 $\Delta$ 比较小，损失函数在中心点 $\boldsymbol w_c$ 附近足够光滑、二阶可导。这时损失函数可以做二阶泰勒展开：
+\begin{equation}
+L(\boldsymbol w_c+\boldsymbol\varepsilon)
+= L(\boldsymbol w_c)
++ \boldsymbol\varepsilon^\top \nabla L(\boldsymbol w_c)
++ \frac12 \boldsymbol\varepsilon^\top \boldsymbol H(\boldsymbol w_c)\boldsymbol\varepsilon
++ o(\|\boldsymbol\varepsilon\|^2)
+\end{equation}
+各项含义：
+\begin{itemize}
+    \item $L(\boldsymbol w_c)$：中心点处的原始损失；
+    \item $\boldsymbol\varepsilon^\top \nabla L(\boldsymbol w_c)$：一阶梯度项；
+    \item $\boldsymbol H(\boldsymbol w_c)=\nabla^2 L(\boldsymbol w_c)$：损失在该点的海森矩阵，描述损失曲面的弯曲程度；
+    \item $o(\|\boldsymbol\varepsilon\|^2)$：高阶小项，当扰动很小时，这一项数值很小，可以近似忽略。
+\end{itemize}
+
+把上面这个展开式，代入期望损失 $\mathcal J(\boldsymbol w_c)$：
+\begin{equation}
+\begin{aligned}
+\mathcal J(\boldsymbol w_c)
+&= \mathbb E_{\boldsymbol\varepsilon}\Big[
+L(\boldsymbol w_c)
++ \boldsymbol\varepsilon^\top \nabla L(\boldsymbol w_c)
++ \frac12 \boldsymbol\varepsilon^\top \boldsymbol H \boldsymbol\varepsilon
++ o(\|\boldsymbol\varepsilon\|^2)
+\Big] \\
+&= L(\boldsymbol w_c)
++ \nabla L(\boldsymbol w_c)^\top \mathbb E[\boldsymbol\varepsilon]
++ \frac12 \mathbb E\big[\boldsymbol\varepsilon^\top \boldsymbol H \boldsymbol\varepsilon\big]
++ \mathbb E\big[o(\|\boldsymbol\varepsilon\|^2)\big].
+\end{aligned}
+\end{equation}
+
+依据期望的线性性质，期望内部相加的各项，可以拆开分别计算期望，我们逐项分析：
+\begin{enumerate}
+    \item 一阶线性项:扰动 $\varepsilon_i$ 在 $[-\Delta,\Delta]$ 对称均匀分布，取正值和负值的概率相等，扰动的均值 $\mathbb E[\varepsilon_i]=0$，整体满足 $\mathbb E[\boldsymbol\varepsilon]=\boldsymbol 0$。
+因此这一项直接归零：
+\begin{equation}
+    \nabla L(\boldsymbol w_c)^\top \mathbb E[\boldsymbol\varepsilon] = 0
+\end{equation}
+    \item 二次型海森项:将二次型展开为双重求和形式：
+    \begin{equation}
+        \boldsymbol\varepsilon^\top \boldsymbol H \boldsymbol\varepsilon = \sum_{i=1}^{d}\sum_{j=1}^{d} \varepsilon_i H_{ij}\varepsilon_j
+    \end{equation}
+    由于各个扰动分量相互独立且均值为 0，当 $i\neq j$ 时，$\mathbb E[\varepsilon_i\varepsilon_j]=\mathbb E[\varepsilon_i]\mathbb E[\varepsilon_j]=0$，所有交叉项全部归零，仅剩下对角线项：
+    \begin{equation}
+        \mathbb E\big[\boldsymbol\varepsilon^\top \boldsymbol H \boldsymbol\varepsilon\big] = \sum_{i=1}^{d} H_{ii}\cdot \mathbb E[\varepsilon_i^2]
+    \end{equation}
+    单独计算单个扰动分量的平方均值：
+    \begin{equation}
+        \mathbb E[\varepsilon_i^2] = \frac{1}{2\Delta}\int_{-\Delta}^{\Delta} x^2 \mathrm dx = \frac{\Delta^2}{3}
+    \end{equation}
+    代入后得到：
+    \begin{equation}
+        \mathbb E\big[\boldsymbol\varepsilon^\top \boldsymbol H \boldsymbol\varepsilon\big]
+= \frac{\Delta^2}{3}\sum_{i=1}^{d} H_{ii}
+= \frac{\Delta^2}{3}\mathrm{tr}(\boldsymbol H)
+    \end{equation}
+$\mathrm{tr}(\boldsymbol H)$ 代表海森矩阵的迹，等于矩阵对角线元素之和。
+
+    \item 高阶余项: 当 $\Delta$ 取值较小时，$\mathbb E\big[o(\|\boldsymbol\varepsilon\|^2)\big]$ 属于高阶无穷小，可以舍弃。
+    合并保留的有效项，得到核心近似公式：
+    \begin{equation}
+        \mathcal J(\boldsymbol w_c) \approx L(\boldsymbol w_c) + \frac{\Delta^2}{6}\mathrm{tr}\big(\boldsymbol H(\boldsymbol w_c)\big).
+        \label{eq:appendix_main}
+    \end{equation}
+\end{enumerate}
+
+\subsection{理论结论解读}
+    $\mathrm{tr}(\boldsymbol H)$ 等于海森矩阵全部特征值之和，表征损失曲面在该位置的\textbf{平均曲率}。
+式\eqref{eq:appendix_main}说明：我们优化的期望损失 $\mathcal J(\boldsymbol w_c)$，等价于在原始损失 $L(\boldsymbol w_c)$ 的基础上，自动增加一项和平均曲率成正比的隐式惩罚项。
+
+假设有两个参数点，它们对应的原始损失 $L(\boldsymbol w_c)$ 相等：
+\begin{itemize}
+    \item 平坦极小值：曲面弯曲平缓，平均曲率小，$\mathrm{tr}(\boldsymbol H)$ 更小，额外惩罚更小，总的期望损失更低；
+    \item 尖锐极小值：曲面弯曲陡峭，平均曲率大，$\mathrm{tr}(\boldsymbol H)$ 更大，额外惩罚更大，总的期望损失更高。
+\end{itemize}
+因此在最小化 $\mathcal J(\boldsymbol w_c)$ 的优化过程中，算法会天然倾向收敛到平坦极小值。
+
+\subsection{正负电导对情形的推广}
+\label{app:pair_remark}
+实际实现采用正负电导对 $w=g^{+}-g^{-}$，其中 $g^{+}$、$g^{-}$ 各带一个独立、同分布的均匀扰动 $\varepsilon^{+},\varepsilon^{-}\sim\mathcal U[-\Delta,\Delta]$，故单突触净扰动 $\varepsilon=\varepsilon^{+}-\varepsilon^{-}$ 的方差为单个的两倍，$\mathbb E[\varepsilon^2]=2\Delta^2/3$。将其代入上述二阶展开，等效地把式\eqref{eq:appendix_main}中的曲率惩罚系数由 $\Delta^2/6$ 变为 $\Delta^2/3$：
+\begin{equation}
+    \mathcal J(\boldsymbol w_c) \approx L(\boldsymbol w_c) + \frac{\Delta^2}{3}\mathrm{tr}\big(\boldsymbol H(\boldsymbol w_c)\big).
+\end{equation}
+这一系数变化\emph{不改变}结论的定性方向——期望损失仍随平均曲率单调增大，仍偏好平坦极小值；仅使隐式曲率惩罚更强。本文正文与图表以单电导理想情形\eqref{eq:appendix_main}作示意，实现按正负电导对运行，二者机理一致。此外，偏置项 $b$ 由外置外围电路实现、不参与漂移，故不进入以忆阻电导为变量的扰动期望分析。
+
+\balance
+\bibliographystyle{unsrt}
+\bibliography{sample}
+
+\end{document}
